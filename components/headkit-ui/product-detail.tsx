@@ -1,0 +1,648 @@
+"use client";
+
+import {
+  useMemo,
+  useState,
+  useTransition,
+  useCallback,
+  useEffect,
+  lazy,
+  Suspense,
+  type ReactNode,
+} from "react";
+import { useRouter, usePathname } from "next/navigation";
+import type { Product, ProductAttribute, ProductVariation } from "@headkit/sdk";
+import { ProductImageGallery } from "@/components/headkit-ui/product-image-gallery";
+import { ProductPrice } from "@/components/headkit-ui/product-price";
+import { pickFirstPrice } from "@/lib/price-display";
+import { VariantSwatch } from "@/components/headkit-ui/variant-swatch";
+import { AvailabilityStatus } from "@/components/headkit-ui/availability-status";
+import { Button } from "@/components/ui/button";
+import { MinusIcon, PlusIcon } from "@/components/icon";
+import { addToCartAction } from "@/lib/cart-actions";
+import { useCartContext } from "@/components/headkit-ui/cart-context";
+import { cn } from "@/lib/utils";
+import type { GiftCardFormValues } from "@/components/gift-card-form";
+import { DeliveryType } from "@/components/gift-card-delivery-type";
+import { Breadcrumb } from "@/components/headkit-ui/breadcrumb";
+import { ProductEnquiry } from "@/components/headkit-ui/product-enquiry";
+import { isColorAttrSlug } from "@/components/headkit-ui/collection/utils";
+
+// Lazy: gift-card-form drags react-hook-form + zod (~63 KB transfer) into the
+// PDP bundle, but only gift-card products render it (RC-1 perf fix).
+const GiftCardForm = lazy(() =>
+  import("@/components/gift-card-form").then((m) => ({
+    default: m.GiftCardForm,
+  })),
+);
+
+interface Props {
+  product: Product;
+  initialSearchParams?: Record<string, string>;
+  breadcrumbItems?: { name: string; uri: string; current: boolean }[];
+  /** Color slug from URL path segment — enables path-based routing mode */
+  initialColor?: string;
+  /** Base path for the product, e.g. "/products/shirt" — triggers path-based routing */
+  productBasePath?: string;
+  /** Slot for dynamic stock rendering (e.g. PPR Suspense boundary). Replaces inline AvailabilityStatus. */
+  stockSlot?: ReactNode;
+}
+
+const VARIABLE = "VARIABLE";
+
+/**
+ * Gravity Forms form id for the PDP product-enquiry form. Hardcoded per the same
+ * convention as the contact page's CONTACT_FORM_ID.
+ */
+const ENQUIRY_FORM_ID = "3";
+
+type TabKey = "description" | "additional" | "reviews";
+
+export function ProductDetail({
+  product,
+  initialSearchParams,
+  breadcrumbItems,
+  initialColor,
+  productBasePath,
+  stockSlot,
+}: Props) {
+  const router = useRouter();
+  const pathname = usePathname();
+
+  const [addingToCart, startTransition] = useTransition();
+  const [cartFeedback, setCartFeedback] = useState<
+    "idle" | "success" | "error"
+  >("idle");
+  const [quantity, setQuantity] = useState(1);
+  const [activeTab, setActiveTab] = useState<TabKey>("description");
+  const { cartData, setCartData, toggleCart } = useCartContext();
+
+  const isVariable = product.type?.toUpperCase() === VARIABLE;
+  const isGiftCard = product.isGiftCard === true;
+  const [giftCardValues, setGiftCardValues] = useState<GiftCardFormValues | null>(null);
+  const [isGiftCardFormValid, setIsGiftCardFormValid] = useState(false);
+
+  const variationAttributes = useMemo(
+    () => product.attributes.filter((a: ProductAttribute) => a.variation),
+    [product.attributes],
+  );
+
+  const [selectedAttributes, setSelectedAttributes] = useState<
+    Record<string, string>
+  >(() => {
+    if (!isVariable) return {};
+
+    // Path-based mode: color comes from URL segment, size defaults from first matching variation.
+    // localStorage is read in a useEffect to avoid SSR/hydration mismatch.
+    if (productBasePath) {
+      const colorKey = variationAttributes.find(
+        (a) => a.slug === "pa_color" || a.slug === "pa_colour",
+      )?.slug;
+      const attrs: Record<string, string> = {};
+      if (colorKey && initialColor) attrs[colorKey] = initialColor;
+
+      const firstMatch = product.variations.find(
+        (v) =>
+          !initialColor ||
+          v.attributes.some(
+            (a) =>
+              (a.key === "pa_color" || a.key === "pa_colour") &&
+              a.value === initialColor,
+          ),
+      );
+      if (firstMatch) {
+        for (const a of firstMatch.attributes) {
+          if (!attrs[a.key]) attrs[a.key] = a.value;
+        }
+      }
+      return attrs;
+    }
+
+    // Search-params mode (existing behavior)
+    const fromParams: Record<string, string> = {};
+    if (initialSearchParams) {
+      for (const attr of variationAttributes) {
+        const val = initialSearchParams[attr.slug];
+        if (val) fromParams[attr.slug] = val;
+      }
+    }
+    if (Object.keys(fromParams).length > 0) return fromParams;
+
+    const firstVariation = product.variations[0];
+    if (!firstVariation) return {};
+    const defaults: Record<string, string> = {};
+    for (const va of firstVariation.attributes) {
+      defaults[va.key] = va.value;
+    }
+    return defaults;
+  });
+
+  // In path-based mode, restore the saved size from localStorage after mount
+  // (deferred to avoid SSR/hydration mismatch).
+  useEffect(() => {
+    if (!productBasePath || !isVariable) return;
+    const sizeKey = variationAttributes.find((a) => a.slug === "pa_size")?.slug;
+    if (!sizeKey) return;
+    const saved = localStorage.getItem(`headkit:size:${product.slug}`);
+    if (!saved) return;
+    setSelectedAttributes((prev) => {
+      if (prev[sizeKey] === saved) return prev;
+      return { ...prev, [sizeKey]: saved };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // intentionally run once on mount only
+
+  const syncUrlWithAttributes = useCallback(
+    (attrs: Record<string, string>) => {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(attrs)) {
+        if (value) params.set(key, value);
+      }
+      const qs = params.toString();
+      router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
+    },
+    [router, pathname],
+  );
+
+  const updateAttributes = useCallback(
+    (next: Record<string, string>) => {
+      if (productBasePath) {
+        const colorKey = variationAttributes.find(
+          (a) => a.slug === "pa_color" || a.slug === "pa_colour",
+        )?.slug;
+        const sizeKey = variationAttributes.find(
+          (a) => a.slug === "pa_size",
+        )?.slug;
+
+        // Persist size to localStorage on every change
+        if (sizeKey && next[sizeKey]) {
+          localStorage.setItem(`headkit:size:${product.slug}`, next[sizeKey]);
+        }
+
+        // Navigate when color changes; otherwise just update state
+        if (colorKey && next[colorKey] !== selectedAttributes[colorKey]) {
+          router.push(`${productBasePath}/${next[colorKey]}`, {
+            scroll: false,
+          });
+          // Don't update state — new page will initialize correctly
+          return;
+        }
+
+        setSelectedAttributes(next);
+        return;
+      }
+
+      setSelectedAttributes(next);
+      syncUrlWithAttributes(next);
+    },
+    [
+      productBasePath,
+      product.slug,
+      variationAttributes,
+      selectedAttributes,
+      router,
+      syncUrlWithAttributes,
+    ],
+  );
+
+  const selectedVariation = useMemo<ProductVariation | null>(() => {
+    if (!isVariable) return null;
+    return (
+      product.variations.find((v: ProductVariation) =>
+        v.attributes.every((a) => selectedAttributes[a.key] === a.value),
+      ) ?? null
+    );
+  }, [isVariable, product.variations, selectedAttributes]);
+
+  // Hidden product context injected into the enquiry form so the WordPress entry
+  // captures which product/variant the shopper asked about. The fieldNames must
+  // match the snakeCased labels of the enquiry form's hidden fields (ENG-794).
+  const enquiryInitialValues = useMemo<
+    { fieldName: string; value: string }[]
+  >(() => {
+    const values: { fieldName: string; value: string }[] = [
+      { fieldName: "product_name", value: product.name },
+    ];
+    if (typeof window !== "undefined") {
+      values.push({
+        fieldName: "product_url",
+        value: `${window.location.origin}${pathname}`,
+      });
+    }
+    for (const attr of variationAttributes) {
+      const selectedSlug = selectedAttributes[attr.slug];
+      if (!selectedSlug) continue;
+      const optionName =
+        attr.fullOptions.find((o) => o.slug === selectedSlug)?.name ??
+        selectedSlug;
+      const fieldName = isColorAttrSlug(attr.slug)
+        ? "product_colour"
+        : attr.slug.includes("size")
+          ? "product_size"
+          : attr.slug;
+      values.push({ fieldName, value: optionName });
+    }
+    return values;
+  }, [product.name, pathname, variationAttributes, selectedAttributes]);
+
+  const galleryImages = useMemo(() => {
+    const base = product.images.map((img) => ({
+      src: img.src,
+      alt: img.alt,
+    }));
+    if (selectedVariation?.image?.src) {
+      return [
+        { src: selectedVariation.image.src, alt: selectedVariation.image.alt },
+        ...base.filter((b) => b.src !== selectedVariation.image.src),
+      ];
+    }
+    return base.length > 0 ? base : [{ src: "/placeholder.png", alt: product.name }];
+  }, [product.images, product.name, selectedVariation]);
+
+  // pickFirstPrice, not `??`: the gateway sends absent sale prices as ""
+  // (empty string), which `??` keeps — rendering A$0.00 on simple non-sale
+  // products (E2E P1-14).
+  const displayPrice = pickFirstPrice(
+    selectedVariation?.price,
+    product.salePrice,
+    product.price,
+  );
+  const displayRegularPrice = pickFirstPrice(
+    selectedVariation?.regularPrice,
+    product.regularPrice,
+  );
+  const isOnSale =
+    selectedVariation !== null ? selectedVariation.onSale : product.onSale;
+
+  const stockStatus =
+    selectedVariation?.stockStatus ?? product.stockStatus ?? "instock";
+  const isOutOfStock = stockStatus?.toLowerCase() === "outofstock";
+
+  const targetId = isVariable
+    ? (selectedVariation?.id ?? product.id)
+    : product.id;
+  const cartItemQty =
+    cartData?.items.find((i) => i.id === String(targetId))?.quantity ?? 0;
+  const maxStock = (selectedVariation ?? product).stockQuantity ?? null;
+  const isAtStockLimit = maxStock !== null && cartItemQty + quantity > maxStock;
+
+  // For a gift card the button must stay disabled until BOTH the form is valid
+  // (isGiftCardFormValid, set on blur) AND the captured values have landed
+  // (giftCardValues, set asynchronously by the form's watch/trigger). Gating on
+  // validity alone let a fast click fire an add BEFORE giftConfig was captured,
+  // sending a bare gift-card line the WooCommerce plugin rejects with
+  // "some required data is missing" (GIFT-02 flake / race).
+  const canAddToCart = (isVariable
+    ? selectedVariation !== null && !isOutOfStock && !isAtStockLimit
+    : !isOutOfStock && !isAtStockLimit)
+    && (!isGiftCard || (isGiftCardFormValid && giftCardValues !== null));
+
+  function handleAddToCart() {
+    setCartFeedback("idle");
+    startTransition(async () => {
+      const id = isVariable
+        ? (selectedVariation?.id ?? product.id)
+        : product.id;
+
+      const hasVariation =
+        isVariable && Object.keys(selectedAttributes).length > 0;
+      const variation = Object.entries(selectedAttributes).map(
+        ([attribute, value]) => ({ attribute, value }),
+      );
+
+      const giftConfig = isGiftCard && giftCardValues ? {
+        sendAsGift: true,
+        toMultiple: [giftCardValues.wc_gc_giftcard_to_multiple],
+        from: giftCardValues.wc_gc_giftcard_from,
+        message: giftCardValues.wc_gc_giftcard_message ?? "",
+        // "Now" (immediate) must OMIT the delivery date entirely — the
+        // WooCommerce Gift Cards plugin validates a supplied delivery_date as a
+        // future timestamp and rejects "today"/past (and empty) with "Invalid
+        // delivery date." Sending an empty string makes commerce drop the field
+        // (its `if DeliveryDate != ""` guard), so the plugin sends immediately.
+        // Only "Later" forwards the user-picked (future) date.
+        deliveryDate:
+          giftCardValues.wc_gc_giftcard_select_delivery === DeliveryType.Later
+            ? giftCardValues.wc_gc_giftcard_delivery
+            : "",
+      } : undefined;
+
+      const result = await addToCartAction(
+        hasVariation
+          ? { id, quantity, variation, ...(giftConfig ? { giftConfig } : {}) }
+          : { id, quantity, ...(giftConfig ? { giftConfig } : {}) },
+      );
+      if (result.success) {
+        setCartData(result.cart);
+        toggleCart(true);
+        setQuantity(1);
+      }
+      setCartFeedback(result.success ? "success" : "error");
+      setTimeout(() => setCartFeedback("idle"), 2000);
+    });
+  }
+
+  const tabs: Array<{ key: TabKey; label: string; hasContent: boolean }> = [
+    {
+      key: "description",
+      label: "Description",
+      hasContent: !!product.description,
+    },
+    {
+      key: "additional",
+      label: "Additional Info",
+      hasContent:
+        product.attributes.filter((a) => a.visible && !a.variation).length > 0,
+    },
+    { key: "reviews", label: "Reviews", hasContent: false },
+  ];
+
+  return (
+    <div className="grid grid-cols-1 gap-8 md:grid-cols-2">
+      {/* Left: image gallery */}
+      <ProductImageGallery
+        images={galleryImages}
+        isSale={isOnSale}
+        isNew={product.isNew}
+      />
+
+      {/* Right: product info */}
+      <div className="flex flex-col">
+        {breadcrumbItems && <div className="mb-4"><Breadcrumb items={breadcrumbItems} /></div>}
+        <h1 className="mb-3 text-2xl font-bold leading-tight text-purple-900 md:text-3xl">
+          {product.name}
+        </h1>
+
+        {product.shortDescription && (
+          <div
+            className="mb-5 text-sm leading-relaxed text-purple-800"
+            dangerouslySetInnerHTML={{ __html: product.shortDescription }}
+          />
+        )}
+
+        {/* Variation attribute selectors */}
+        {isVariable && variationAttributes.length > 0 && (
+          <div className="mb-5 flex flex-col gap-4">
+            {variationAttributes.map((attr: ProductAttribute) => (
+              <div key={attr.id}>
+                <div className="mb-2 flex items-center gap-2">
+                  <p className="font-semibold text-purple-800">{attr.name}</p>
+                  {selectedAttributes[attr.slug] && (
+                    <span className="capitalize text-gray-700">
+                      {
+                        attr.fullOptions.find(
+                          (o) => o.slug === selectedAttributes[attr.slug],
+                        )?.name
+                      }
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-3">
+                  {attr.fullOptions.map((option) => {
+                    const isUnavailable = !product.variations.some(
+                      (v: ProductVariation) =>
+                        v.attributes.some(
+                          (a) => a.key === attr.slug && a.value === option.slug,
+                        ),
+                    );
+
+                    const isIncompatible =
+                      !isUnavailable &&
+                      !product.variations.some((v: ProductVariation) => {
+                        const matchesThis = v.attributes.some(
+                          (a) => a.key === attr.slug && a.value === option.slug,
+                        );
+                        const matchesOthers = variationAttributes
+                          .filter((other) => other.slug !== attr.slug)
+                          .every((other) => {
+                            const sel = selectedAttributes[other.slug];
+                            return (
+                              !sel ||
+                              v.attributes.some(
+                                (a) => a.key === other.slug && a.value === sel,
+                              )
+                            );
+                          });
+                        return matchesThis && matchesOthers;
+                      });
+
+                    return (
+                      <VariantSwatch
+                        key={option.slug}
+                        label={option.name}
+                        value={option.slug}
+                        color1={option.swatchColor}
+                        color2={option.swatchColor2}
+                        selectedOptionValue={
+                          selectedAttributes[attr.slug] ?? ""
+                        }
+                        onClick={() => {
+                          const next = {
+                            ...selectedAttributes,
+                            [attr.slug]: option.slug,
+                          };
+                          const isValid = product.variations.some(
+                            (v: ProductVariation) =>
+                              v.attributes.every(
+                                (a) => next[a.key] === a.value,
+                              ),
+                          );
+                          if (!isValid) {
+                            const fallback = product.variations.find(
+                              (v: ProductVariation) =>
+                                v.attributes.some(
+                                  (a) =>
+                                    a.key === attr.slug &&
+                                    a.value === option.slug,
+                                ),
+                            );
+                            if (fallback) {
+                              const cascaded: Record<string, string> = {};
+                              for (const a of fallback.attributes) {
+                                cascaded[a.key] = a.value;
+                              }
+                              updateAttributes(cascaded);
+                              return;
+                            }
+                          }
+                          updateAttributes(next);
+                        }}
+                        isUnavailable={isUnavailable}
+                        isIncompatible={isIncompatible}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Gift card recipient form */}
+        {isGiftCard && (
+          <Suspense fallback={null}>
+            <GiftCardForm
+              emitClickEvent={(values) => setGiftCardValues(values)}
+              onFormValid={(valid) => setIsGiftCardFormValid(valid)}
+            />
+          </Suspense>
+        )}
+
+        {/* Availability status */}
+        <div className="mb-4">
+          {stockSlot ?? (
+            <AvailabilityStatus
+              stockStatus={stockStatus}
+              stockQuantity={(selectedVariation ?? product).stockQuantity ?? null}
+            />
+          )}
+        </div>
+
+        {/* Price */}
+        <div className="mb-6">
+          <ProductPrice
+            price={displayPrice}
+            regularPrice={displayRegularPrice}
+            onSale={isOnSale}
+          />
+        </div>
+
+        {/* Quantity selector + Add to Cart */}
+        <div className="mb-6 flex items-center gap-3">
+          <div className="flex items-center rounded-md border border-gray-300">
+            <button
+              type="button"
+              onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+              disabled={quantity <= 1}
+              className="px-3 py-2.5 text-gray-600 transition-colors hover:text-gray-900 disabled:opacity-40"
+              aria-label="Decrease quantity"
+            >
+              <MinusIcon className="h-4 w-4" />
+            </button>
+            <input
+              type="number"
+              min={1}
+              max={maxStock ?? 99}
+              value={quantity}
+              onChange={(e) => {
+                const val = parseInt(e.target.value);
+                if (!isNaN(val) && val >= 1) setQuantity(val);
+              }}
+              className="w-12 border-x border-gray-300 py-2 text-center text-sm font-medium [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+              aria-label="Quantity"
+            />
+            <button
+              type="button"
+              onClick={() =>
+                setQuantity((q) =>
+                  maxStock ? Math.min(maxStock, q + 1) : q + 1,
+                )
+              }
+              disabled={maxStock !== null && quantity >= maxStock}
+              className="px-3 py-2.5 text-gray-600 transition-colors hover:text-gray-900 disabled:opacity-40"
+              aria-label="Increase quantity"
+            >
+              <PlusIcon className="h-4 w-4" />
+            </button>
+          </div>
+
+          <Button
+            className={cn(
+              "flex-1",
+              cartFeedback === "success" && "bg-green-600 hover:bg-green-700",
+              cartFeedback === "error" && "bg-red-600 hover:bg-red-700",
+            )}
+            disabled={!canAddToCart}
+            loading={addingToCart}
+            loadingText="Adding…"
+            rightIcon="shoppingBag"
+            onClick={handleAddToCart}
+          >
+            {cartFeedback === "success"
+              ? "Added to cart!"
+              : cartFeedback === "error"
+                ? "Error — try again"
+                : isOutOfStock
+                  ? "Out of stock"
+                  : isAtStockLimit
+                    ? "Max qty reached"
+                    : isVariable && !selectedVariation
+                      ? "Select options"
+                      : "Add to cart"}
+          </Button>
+        </div>
+
+        {!isGiftCard && (
+          <div className="mb-6">
+            <ProductEnquiry
+              formId={ENQUIRY_FORM_ID}
+              productName={product.name}
+              initialValues={enquiryInitialValues}
+            />
+          </div>
+        )}
+
+        {/* SKU */}
+        {product.sku && (
+          <p className="mb-6 text-xs text-gray-800">SKU: {product.sku}</p>
+        )}
+
+        {/* Tabs: Description / Additional Info / Reviews */}
+        <div className="border-t pt-6">
+          <div className="flex border-b">
+            {tabs
+              .filter((t) => t.hasContent || t.key === "reviews")
+              .map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setActiveTab(tab.key)}
+                  className={cn(
+                    "relative px-4 py-3 text-sm font-medium transition-colors",
+                    activeTab === tab.key
+                      ? "text-purple-800"
+                      : "text-gray-800 hover:text-gray-900",
+                  )}
+                >
+                  {tab.label}
+                  {activeTab === tab.key && (
+                    <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-purple-800" />
+                  )}
+                </button>
+              ))}
+          </div>
+
+          <div className="py-6">
+            {activeTab === "description" && product.description && (
+              <div
+                className="prose prose-sm max-w-none text-purple-800"
+                dangerouslySetInnerHTML={{ __html: product.description }}
+              />
+            )}
+
+            {activeTab === "additional" && (
+              <div className="space-y-3">
+                {product.attributes
+                  .filter((a) => a.visible && !a.variation)
+                  .map((attr) => (
+                    <div key={attr.id} className="flex gap-4 text-sm">
+                      <span className="w-32 shrink-0 font-medium text-gray-700">
+                        {attr.name}
+                      </span>
+                      <span className="text-gray-600">
+                        {attr.options.join(", ")}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {activeTab === "reviews" && (
+              <p className="text-sm text-gray-500">Reviews coming soon.</p>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
