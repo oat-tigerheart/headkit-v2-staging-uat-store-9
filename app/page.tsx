@@ -226,6 +226,19 @@ export default function Home() {
   // so the homepage is visible without JavaScript.
   return (
     <div className="overflow-hidden">
+      <div
+        data-testid="mirror-sync-banner"
+        className="bg-purple-700 px-5 py-4 text-center text-white md:px-10"
+      >
+        <p className="text-lg font-bold tracking-wide">
+          MIRROR SYNC TEST — customer repo edit #1
+        </p>
+        <p className="mt-1 text-sm opacity-90">
+          Edited in oat-tigerheart/headkit-v2-staging-uat-store-9 on 2026-07-31.
+          If you can read this, the push mirrored to the HeadKit org repo and
+          Vercel rebuilt the storefront.
+        </p>
+      </div>
       <HomeContent />
     </div>
   );
